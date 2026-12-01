@@ -11,7 +11,7 @@ function showRail(html) {
 }
 const DAY = 864e5;
 const COLORS = ['#6366f1', '#ec4899', '#f59e0b', '#10b981', '#06b6d4', '#ef4444', '#8b5cf6', '#84cc16'];
-const PRIO = { 1: 'Top', 2: 'High', 3: 'Normal' };
+const PRIO = { 1: 'Top', 2: 'High' };
 const TYPE = { project: 'Project', task: 'Task' };
 const typeTag = p => p.type === 'task' ? '<span class="ttag">Task</span>' : '';
 const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
@@ -59,8 +59,52 @@ function ago(at) {
   return `${fmtDay(at.slice(0, 10), { month: 'short', day: 'numeric' })} · ${jDay(at.slice(0, 10))}`;
 }
 
+// ---------- deadlines -------------------------------------------------------
+// Tasks and todos can carry an optional deadline ('YYYY-MM-DDTHH:MM', local time).
+// A badge shows the time left (or overdue) and is refreshed every 30s by tickDeadlines().
+function countdown(deadline) {
+  const ms = new Date(deadline) - Date.now();
+  const m = Math.floor(Math.abs(ms) / 6e4), d = Math.floor(m / 1440), h = Math.floor(m % 1440 / 60), mm = m % 60;
+  const span = d ? `${d}d${h ? ` ${h}h` : ''}` : h ? `${h}h${mm ? ` ${mm}m` : ''}` : `${mm}m`;
+  const level = ms < 0 ? 'over' : ms < DAY ? 'soon' : ms < 3 * DAY ? 'near' : 'later';
+  return { text: ms < 0 ? `${span} overdue` : `${span} left`, level };
+}
+const dlTitle = d => `Deadline ${d.replace('T', ' ')} · ${jDay(d.slice(0, 10), { year: true })}`;
+function dlBadge(deadline) {
+  if (!deadline) return '';
+  const c = countdown(deadline);
+  return `<span class="dl dl-${c.level}" data-deadline="${deadline}" title="${dlTitle(deadline)}">⏱ ${c.text}</span>`;
+}
+function tickDeadlines() {
+  document.querySelectorAll('[data-deadline]').forEach(el => {
+    const c = countdown(el.dataset.deadline);
+    el.className = `dl dl-${c.level}`;
+    el.textContent = `⏱ ${c.text}`;
+    const item = el.closest('.dl-item');
+    if (item) item.className = item.className.replace(/lvl-\w+/, `lvl-${c.level}`);
+  });
+}
+setInterval(tickDeadlines, 30e3);
+
+// The strip on top of the overview: every open task and todo with a deadline, soonest first.
+function deadlineStrip(todos) {
+  const tasks = state.projects.filter(p => p.type === 'task' && p.status !== 'closed' && p.deadline);
+  const items = [
+    ...tasks.map(k => ({ deadline: k.deadline, color: k.color, pid: k.id, title: k.name, sub: '<span class="ttag">Task</span>' })),
+    ...todos.filter(t => t.deadline).map(t => ({ deadline: t.deadline, color: t.color, pid: t.project_id, title: t.title, sub: `<span class="muted">${esc(t.project)}</span>` })),
+  ].sort((a, b) => a.deadline.localeCompare(b.deadline));
+  return `<section class="deadlines">
+      <h2>Deadlines <span class="muted small">${items.length || ''}</span></h2>
+      ${items.length ? `<div class="dl-strip">${items.map(i => `
+        <a class="dl-item lvl-${countdown(i.deadline).level}" href="#/p/${i.pid}" data-pid="${i.pid}" style="--c:${i.color}">
+          ${dlBadge(i.deadline)}
+          <span class="dl-what"><b dir="auto">${esc(i.title)}</b><span class="small">${i.sub}</span></span>
+        </a>`).join('')}</div>` : '<p class="muted small">No deadlines set. Give a task or todo one from its edit form.</p>'}
+    </section>`;
+}
+
 // ---------- state & routing -------------------------------------------------
-const state = { projects: [], entries: [], current: null, range: 90, focus: null, logDays: 10, todoSort: 'newest' };
+const state = { projects: [], entries: [], current: null, range: 90, focus: null, logDays: 10, todoSort: 'newest', p2Open: false };
 
 // URL shape: "#/" or "#/closed" picks the main page; an optional "/p/<id>" suffix
 // opens that project in the left detail panel next to it.
@@ -103,6 +147,7 @@ document.addEventListener('keydown', e => {
 // Finished projects and tasks live here instead of cluttering the overview.
 function showClosed() {
   showRail(null);
+  main.classList.remove('overview');
   const done = state.projects.filter(p => p.status === 'closed');
   main.innerHTML = `
     <header class="head"><div>
@@ -122,21 +167,20 @@ function showClosed() {
 async function showOverview() {
   const todos = await api('GET', '/api/todos');
   const active = state.projects.filter(p => p.status !== 'closed');
-  // One row per priority tier (P1 → P3). Within a row: open projects first, then
+  // One row per priority tier (P1, P2). P2 starts compact (titles only) until expanded. Within a row: open projects first, then
   // blocked, then paused; ties keep the API order (most recent activity first).
   // Projects get the big priority-tier cards; tasks get a compact list below.
   const STATUS_ORDER = { open: 0, blocked: 1, paused: 2 };
   const byPrio = (a, b) => a.priority - b.priority || STATUS_ORDER[a.status] - STATUS_ORDER[b.status];
   const projects = active.filter(p => p.type !== 'task');
   const tasks = active.filter(p => p.type === 'task').sort(byPrio); // stable: keeps API activity order
-  const tiers = [1, 2, 3].map(n => ({
+  const tiers = [1, 2].map(n => ({
     n,
-    list: projects.filter(p => p.priority === n).sort(byPrio),
+    list: projects.filter(p => Math.min(p.priority, 2) === n).sort(byPrio),  // anything below P1 lands in P2
   })).filter(t => t.list.length);
   const card = p => `
-        <a class="topcard st-${p.status}" href="#/p/${p.id}" data-pid="${p.id}" style="--c:${p.color}">
+        <a class="topcard st-${p.status}${p.todos ? '' : ' no-todos'}" href="#/p/${p.id}" data-pid="${p.id}" style="--c:${p.color}">
           <div class="row between"><b>${esc(p.name)}</b>${p.status === 'blocked' ? '<span class="blk small">blocked</span>' : p.status === 'paused' ? '<span class="muted small">paused</span>' : ''}</div>
-          ${p.description ? `<div class="pdesc muted small" title="${esc(p.description)}">${esc(p.description)}</div>` : ''}
           ${p.blockers ? `<div class="next blk">⛔ ${esc(p.first_blocker)}${p.blockers > 1 ? ` <span class="muted small">+${p.blockers - 1} more</span>` : ''}</div>` : ''}
           <div class="next${p.next_todo ? ' has-todo' : ''}">${p.next_todo ? `→ ${esc(p.next_todo)}` : '<span class="muted">No todos planned</span>'}</div>
           <div class="muted small">${p.todos} todo · ${p.actions} done · last ${ago(p.last_at)}</div>
@@ -152,18 +196,22 @@ async function showOverview() {
           </span>
           <span class="tside small">
             ${p.status !== 'open' ? `<span class="${p.status === 'blocked' ? 'blk' : 'muted'}">${p.status}</span>` : ''}
+            ${dlBadge(p.deadline)}
             <span class="muted">${p.todos ? `${p.todos} todo · ` : ''}${ago(p.last_at)}</span>
           </span>
         </a>`;
 
   showRail(todoRail(todos));
+  main.classList.add('overview');
   main.innerHTML = `
+    ${deadlineStrip(todos)}
     <section>
       <h2>Projects</h2>
       ${tiers.length ? tiers.map(t => `
         <div class="tier">
           <div class="tier-head"><span class="prio p${t.n}">P${t.n}</span><span class="muted small">${t.list.length} item${t.list.length > 1 ? 's' : ''}</span></div>
-          <div class="cards-grid">${t.list.map(card).join('')}</div>
+          <div class="cards-grid"${t.n === 2 ? ' data-collapsible' : ''}>${t.list.map(card).join('')}</div>
+          ${t.n === 2 ? '<button class="btn wide tier-more" data-act="toggle-p2"></button>' : ''}
         </div>`).join('') : '<p class="muted">No active projects.</p>'}
     </section>
 
@@ -172,6 +220,40 @@ async function showOverview() {
       ${tasks.length ? `<div class="tasklist">${tasks.map(taskRow).join('')}</div>` : '<p class="muted">No active tasks.</p>'}
     </section>
 `;
+  fitP2();
+}
+
+// Collapsed P2 shows every card in compact form (title only); expanded restores full cards.
+// With animate, each card's height and padding glide between the two sizes while the
+// details fade; on collapse the details stay rendered until the cards have shrunk.
+function fitP2(animate = false) {
+  const grid = $('.cards-grid[data-collapsible]', main);
+  if (!grid) return;
+  const compact = !state.p2Open;
+  grid.nextElementSibling.textContent = compact ? 'Show details' : 'Show less';
+  const cards = [...grid.children];
+  cards.forEach(c => c.getAnimations({ subtree: true }).forEach(a => a.cancel()));  // a quick second click restarts cleanly
+  if (!animate || matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    grid.classList.toggle('compact', compact);
+    return;
+  }
+  const box = () => cards.map(c => {
+    const s = getComputedStyle(c);
+    return { height: `${c.offsetHeight}px`, paddingTop: s.paddingTop, paddingBottom: s.paddingBottom, overflow: 'hidden' };
+  });
+  const from = box();
+  grid.classList.toggle('compact', compact);
+  const to = box();
+  if (compact) grid.classList.remove('compact');
+  const timing = { duration: 260, easing: 'cubic-bezier(.2, .7, .3, 1)' };
+  const anims = cards.map((c, i) => c.animate([from[i], to[i]], timing));
+  const fades = [...grid.querySelectorAll('.topcard > :not(:first-child)')].map(d => d.animate(
+    compact ? [{ opacity: 1 }, { opacity: 0 }] : [{ opacity: 0 }, { opacity: 1 }],
+    { ...timing, duration: compact ? 150 : 260, fill: 'both' }));
+  Promise.all(anims.map(a => a.finished))
+    .then(() => { if (compact) grid.classList.add('compact'); })
+    .catch(() => {})  // cancelled by another click, which takes over from here
+    .finally(() => fades.forEach(f => f.cancel()));
 }
 
 // Left panel when nothing is selected: the daily log across all projects.
@@ -224,7 +306,8 @@ function todoRow(t, withTag) {
       ${withTag ? `<div class="row rail-meta">
         <a class="tag" href="#/p/${t.project_id}">${esc(t.project)}</a>
         <span class="muted small" title="Created ${t.created_at.replace('T', ' ')} · ${jDay(t.created_at.slice(0, 10), { year: true })}">${ago(t.created_at)}</span>
-      </div>` : ''}
+        ${dlBadge(t.deadline)}
+      </div>` : t.deadline ? `<div class="rail-meta">${dlBadge(t.deadline)}</div>` : ''}
     </div>
   </li>`;
 }
@@ -239,6 +322,7 @@ function taskGroup(k, subs) {
         <span class="prio p${k.priority}">P${k.priority}</span>
         ${k.status === 'blocked' ? `<span class="blk small" title="${esc(k.first_blocker)}">⛔ blocked</span>` : k.status === 'paused' ? '<span class="muted small">paused</span>' : ''}
         <span class="muted small" title="Created ${k.created_at.replace('T', ' ')} · ${jDay(k.created_at.slice(0, 10), { year: true })}">${ago(k.created_at)}</span>
+        ${dlBadge(k.deadline)}
       </div>
     </div>
   </li>${subs.map(t => todoRow(t, false)).join('')}`;
@@ -315,7 +399,7 @@ async function showProject(opened) {
   const p = state.projects.find(x => x.id === state.current);
   if (!p) { location.hash = baseHash(); return; }
   state.entries = await api('GET', `/api/projects/${p.id}/entries`);
-  const todos = state.entries.filter(e => e.kind === 'todo').sort((a, b) => a.at.localeCompare(b.at) || a.id - b.id);
+  const todos = state.entries.filter(e => e.kind === 'todo').sort((a, b) => (a.position ?? 0) - (b.position ?? 0) || a.at.localeCompare(b.at) || a.id - b.id);
   const actions = state.entries.filter(e => e.kind === 'action');
   const blockers = state.entries.filter(e => e.kind === 'blocker').sort((a, b) => a.at.localeCompare(b.at) || a.id - b.id);
 
@@ -326,9 +410,10 @@ async function showProject(opened) {
         <button class="icon dclose" data-act="close" title="Close (Esc)">✕</button>
       </div>
       ${p.description ? `<p class="desc" dir="auto">${esc(p.description)}</p>` : ''}
+      ${p.type === 'task' && p.deadline && p.status !== 'closed' ? `<div class="dhead-dl">${dlBadge(p.deadline)}</div>` : ''}
       <div class="controls">
         <select data-pfield="status">${['open', 'blocked', 'paused', 'closed'].map(s => `<option ${s === p.status ? 'selected' : ''}>${s}</option>`).join('')}</select>
-        <select data-pfield="priority">${[1, 2, 3].map(n => `<option value="${n}" ${n === p.priority ? 'selected' : ''}>P${n} · ${PRIO[n]}</option>`).join('')}</select>
+        <select data-pfield="priority">${[1, 2].map(n => `<option value="${n}" ${n === p.priority ? 'selected' : ''}>P${n} · ${PRIO[n]}</option>`).join('')}</select>
         <button class="btn sm" data-act="edit-project">Edit</button>
       </div>
     </header>
@@ -367,15 +452,17 @@ async function showProject(opened) {
 
         <section class="panel">
           <h2>Todo <span class="muted small">${todos.length || ''}</span></h2>
-          <form data-form="todo" class="row">
+          <form data-form="todo" class="row wrap todo-form">
             <input name="title" id="todo-input" placeholder="Plan something…" required>
+            <label class="dl-field">Deadline (optional)<input type="datetime-local" name="deadline"></label>
             <button class="btn">Add</button>
           </form>
-          <ul class="todos">
+          <ul class="todos"${todos.length > 1 ? ' data-sortable title="Drag to reorder — the top one is shown on the card"' : ''}>
             ${todos.map(t => `
               <li data-entry="${t.id}">
+                ${todos.length > 1 ? '<span class="drag" aria-hidden="true">⋮⋮</span>' : ''}
                 <button class="check" data-act="complete" data-id="${t.id}" title="Mark done → becomes an action now"></button>
-                <span class="grow">${esc(t.title)}${t.note ? `<small class="muted block">${esc(t.note)}</small>` : ''}</span>
+                <span class="grow">${esc(t.title)}${t.note ? `<small class="muted block">${esc(t.note)}</small>` : ''}${t.deadline ? `<span class="block">${dlBadge(t.deadline)}</span>` : ''}</span>
                 <button class="icon" data-act="edit-entry" data-id="${t.id}" title="Edit">✎</button>
                 <button class="icon" data-act="del-entry" data-id="${t.id}" title="Delete">✕</button>
               </li>`).join('')}
@@ -452,6 +539,7 @@ function entryEditor(e) {
   return `<form data-form="entry-edit" data-id="${e.id}" class="stack edit">
     <input name="title" value="${esc(e.title)}" required>
     <textarea name="note" rows="2" placeholder="Details">${esc(e.note)}</textarea>
+    ${e.kind === 'todo' ? `<label>Deadline (optional — clear it to remove)<input type="datetime-local" name="deadline" value="${e.deadline || ''}"></label>` : ''}
     <div class="row">
       <input type="datetime-local" name="at" value="${e.at}" required>
       <button class="btn primary">Save</button>
@@ -466,6 +554,7 @@ function projectEditor(p) {
       `<label><input type="radio" name="type" value="${k}" ${k === p.type ? 'checked' : ''}><span>${l}</span></label>`).join('')}</div>
     <input name="name" value="${esc(p.name)}" required>
     <textarea name="description" rows="3" placeholder="Description">${esc(p.description)}</textarea>
+    <label class="task-only">Deadline (optional — clear it to remove)<input type="datetime-local" name="deadline" value="${p.deadline || ''}"></label>
     ${swatches(p.color)}<input type="hidden" name="color" value="${p.color}">
     <div class="row between">
       <button type="button" class="btn danger" data-act="del-project">Delete ${TYPE[p.type].toLowerCase()}</button>
@@ -480,6 +569,48 @@ const swatches = sel => `<div class="swatches">${COLORS.map(c => `<button type="
 const formData = f => Object.fromEntries(new FormData(f));
 const entry = id => state.entries.find(e => e.id === +id);
 
+// Drag a todo row to reorder; the top one becomes the card's next todo. With a mouse the
+// whole row is the grip (a short move starts the drag, so clicks still work); on touch
+// screens only the ⋮⋮ handle is, so the list can still be scrolled.
+// Pointer events (not HTML5 drag-and-drop) so it also works on touch screens.
+document.addEventListener('pointerdown', ev => {
+  const li = ev.target.closest('[data-sortable] > li:not(.editing)');
+  if (!li || ev.button !== 0 || ev.target.closest('button, input, textarea, select, a')) return;
+  const touch = ev.pointerType === 'touch';
+  if (touch && !ev.target.closest('.drag')) return;
+  ev.preventDefault();  // no text selection while dragging
+  const list = li.parentElement;
+  const order = () => [...list.children].map(x => +x.dataset.entry);
+  const before = order().join();
+  const startY = ev.clientY;
+  let active = touch;
+  if (active) li.classList.add('dragging');
+  // Listen on window: moving the <li> in the DOM would drop pointer capture on it.
+  const move = e => {
+    if (!active) {
+      if (Math.abs(e.clientY - startY) < 4) return;
+      active = true;
+      li.classList.add('dragging');
+    }
+    const next = [...list.children].find(x => x !== li && e.clientY < x.getBoundingClientRect().top + x.offsetHeight / 2);
+    if (next !== li.nextElementSibling) list.insertBefore(li, next ?? null);
+  };
+  const end = async () => {
+    window.removeEventListener('pointermove', move);
+    window.removeEventListener('pointerup', end);
+    window.removeEventListener('pointercancel', end);
+    li.classList.remove('dragging');
+    document.body.classList.remove('grabbing');
+    if (order().join() === before) return;
+    await api('PUT', `/api/projects/${state.current}/todo-order`, { ids: order() });
+    route();
+  };
+  document.body.classList.add('grabbing');
+  window.addEventListener('pointermove', move);
+  window.addEventListener('pointerup', end);
+  window.addEventListener('pointercancel', end);
+});
+
 document.addEventListener('submit', async ev => {
   const f = ev.target, kind = f.dataset.form;
   if (!kind) return;
@@ -489,7 +620,7 @@ document.addEventListener('submit', async ev => {
     await api('POST', `/api/projects/${state.current}/entries`, { ...data, kind: 'action' });
     state.focus = '#action-input';
   } else if (kind === 'todo') {
-    await api('POST', `/api/projects/${state.current}/entries`, { title: data.title, kind: 'todo', at: nowLocal() });
+    await api('POST', `/api/projects/${state.current}/entries`, { title: data.title, kind: 'todo', at: nowLocal(), deadline: data.deadline });
     state.focus = '#todo-input';
   } else if (kind === 'blocker') {
     await api('POST', `/api/projects/${state.current}/entries`, { title: data.title, kind: 'blocker', at: nowLocal() });
@@ -497,8 +628,10 @@ document.addEventListener('submit', async ev => {
   } else if (kind === 'entry-edit') {
     await api('PATCH', `/api/entries/${f.dataset.id}`, data);
   } else if (kind === 'project-edit') {
+    if (data.type !== 'task') data.deadline = '';  // deadlines are for tasks only
     await api('PATCH', `/api/projects/${state.current}`, data);
   } else if (kind === 'new-project') {
+    if (data.type !== 'task') delete data.deadline;
     const p = await api('POST', '/api/projects', data);
     $('#dlg').close();
     f.reset();
@@ -548,6 +681,7 @@ document.addEventListener('click', async ev => {
     case 'range': state.range = +v; state.logDays = 10; return showDayLog();
     case 'more-days': state.logDays += 14; return showDayLog();
     case 'todo-sort': state.todoSort = v; return showOverview();
+    case 'toggle-p2': state.p2Open = !state.p2Open; return fitP2(true);
     case 'close': return closeDetail();
     case 'refresh': return route();
     case 'edit-project': {

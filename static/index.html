@@ -19,7 +19,7 @@
     <button class="btn sm primary" data-act="new-project" data-v="project">+ <span class="wide-only">New </span>project</button>
     <button class="btn sm" data-act="new-project" data-v="task">+ <span class="wide-only">New </span>task</button>
     <button class="btn sm theme-toggle" data-act="theme"></button>
-    <form method="post" action="/logout" class="logout"><button class="btn sm" title="Log out" aria-label="Log out"><span class="wide-only">Log out</span><span class="narrow-only">⏻</span></button></form>
+    <form method="post" action="/logout" class="logout"><button class="btn sm icon-btn" title="Log out" aria-label="Log out"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="M16 17l5-5-5-5"/><path d="M21 12H9"/></svg></button></form>
   </header>
 
   <aside id="detail"></aside>
@@ -35,11 +35,11 @@
       </div>
       <input name="name" placeholder="Name" required autofocus>
       <textarea name="description" rows="3" placeholder="What is it about? (optional)"></textarea>
+      <label class="task-only">Deadline (optional)<input type="datetime-local" name="deadline"></label>
       <label>Priority
         <select name="priority">
           <option value="1">P1 — top</option>
           <option value="2" selected>P2 — high</option>
-          <option value="3">P3 — normal</option>
         </select>
       </label>
       <div class="swatches" data-swatches></div>

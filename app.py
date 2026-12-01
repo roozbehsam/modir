@@ -12,8 +12,7 @@ DB_PATH = os.environ.get("DB_PATH", os.path.join(os.path.dirname(__file__), "dat
 app = Flask(__name__, static_folder="static", static_url_path="")
 
 # ---- auth -------------------------------------------------------------------
-# Single-user login. Credentials come from the environment; MODIR_PASSWORD is required.
-USERNAME = os.environ.get("MODIR_USER", "admin")
+# Single-user login: just a password, from MODIR_PASSWORD (required).
 PASSWORD = os.environ.get("MODIR_PASSWORD", "")
 if not PASSWORD:
     raise SystemExit("MODIR_PASSWORD is not set — refusing to start without a login password.")
@@ -46,7 +45,7 @@ PUBLIC_PATHS = {"/login", "/login.html", "/style.css", "/favicon.svg"}
 
 @app.before_request
 def require_login():
-    if request.path in PUBLIC_PATHS or session.get("user") == USERNAME:
+    if request.path in PUBLIC_PATHS or session.get("logged_in"):
         return None
     if request.path.startswith("/api/"):
         return jsonify(error="login required"), 401
@@ -55,22 +54,19 @@ def require_login():
 
 @app.get("/login")
 def login_page():
-    if session.get("user") == USERNAME:
+    if session.get("logged_in"):
         return redirect("/")
     return app.send_static_file("login.html")
 
 
 @app.post("/login")
 def login():
-    user = request.form.get("username", "")
     pw = request.form.get("password", "")
-    ok_user = hmac.compare_digest(user.encode(), USERNAME.encode())
-    ok_pw = hmac.compare_digest(pw.encode(), PASSWORD.encode())
-    if not (ok_user and ok_pw):
+    if not hmac.compare_digest(pw.encode(), PASSWORD.encode()):
         time.sleep(1)  # slow down guessing
         return redirect("/login?error=1")
     session.clear()
-    session["user"] = USERNAME
+    session["logged_in"] = True
     session.permanent = bool(request.form.get("remember"))
     return redirect("/")
 
@@ -86,9 +82,10 @@ CREATE TABLE IF NOT EXISTS projects (
     name        TEXT    NOT NULL,
     description TEXT    NOT NULL DEFAULT '',
     status      TEXT    NOT NULL DEFAULT 'open',   -- open | blocked | paused | closed
-    priority    INTEGER NOT NULL DEFAULT 2,        -- 1 (top) .. 3 (normal)
+    priority    INTEGER NOT NULL DEFAULT 2,        -- 1 (top) | 2 (high)
     color       TEXT    NOT NULL DEFAULT '#6366f1',
     type        TEXT    NOT NULL DEFAULT 'project', -- project | task
+    deadline    TEXT,                              -- optional, tasks only: local 'YYYY-MM-DDTHH:MM'
     created_at  TEXT    NOT NULL
 );
 CREATE TABLE IF NOT EXISTS entries (
@@ -98,7 +95,9 @@ CREATE TABLE IF NOT EXISTS entries (
     title       TEXT    NOT NULL,
     note        TEXT    NOT NULL DEFAULT '',
     at          TEXT    NOT NULL,                  -- local time 'YYYY-MM-DDTHH:MM' (editable)
-    created_at  TEXT    NOT NULL
+    created_at  TEXT    NOT NULL,
+    position    REAL,                              -- todo order within a project (lowest = next)
+    deadline    TEXT                               -- optional, todos only: local 'YYYY-MM-DDTHH:MM'
 );
 CREATE INDEX IF NOT EXISTS idx_entries_project ON entries(project_id, kind, at);
 """
@@ -134,9 +133,22 @@ def init_db():
         cols = {r[1] for r in conn.execute("PRAGMA table_info(projects)")}
         if "type" not in cols:  # migrate databases created before tasks existed
             conn.execute("ALTER TABLE projects ADD COLUMN type TEXT NOT NULL DEFAULT 'project'")
+        if "position" not in {r[1] for r in conn.execute("PRAGMA table_info(entries)")}:
+            # Todos got a manual order; seed it from the old implicit order (oldest first).
+            conn.execute("ALTER TABLE entries ADD COLUMN position REAL")
+            conn.execute(
+                """UPDATE entries SET position = (
+                     SELECT COUNT(*) FROM entries e2
+                     WHERE e2.project_id = entries.project_id AND e2.kind = 'todo'
+                       AND (e2.at < entries.at OR (e2.at = entries.at AND e2.id < entries.id)))
+                   WHERE kind = 'todo'"""
+            )
+        for table in ("projects", "entries"):
+            if "deadline" not in {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN deadline TEXT")
         # One-time migration: 'done' was renamed to 'closed', and closing a task used to log a
         # "Done: <name>" / "Closed: <name>" action. Closing is no longer logged, so drop those.
-        conn.execute("UPDATE projects SET priority = 3 WHERE priority > 3")  # P4 was folded into P3
+        conn.execute("UPDATE projects SET priority = 2 WHERE priority > 2")  # P3/P4 were folded into P2
         if conn.execute("UPDATE projects SET status = 'closed' WHERE status = 'done'").rowcount:
             conn.execute(
                 """DELETE FROM entries
@@ -154,7 +166,15 @@ def clean(data, allowed):
     if "kind" in out and out["kind"] not in KINDS:
         abort(400, "bad kind")
     if "priority" in out:
-        out["priority"] = min(3, max(1, int(out["priority"])))
+        out["priority"] = min(2, max(1, int(out["priority"])))
+    if "deadline" in out:
+        d = str(out["deadline"] or "").strip()[:16]
+        if d:
+            try:
+                datetime.strptime(d, "%Y-%m-%dT%H:%M")
+            except ValueError:
+                abort(400, "bad deadline")
+        out["deadline"] = d or None
     for key in ("name", "title"):
         if key in out:
             out[key] = str(out[key]).strip()
@@ -195,7 +215,7 @@ def index():
 
 # ---- projects ---------------------------------------------------------------
 
-PROJECT_FIELDS = {"name", "description", "status", "priority", "color", "type"}
+PROJECT_FIELDS = {"name", "description", "status", "priority", "color", "type", "deadline"}
 
 
 @app.get("/api/projects")
@@ -210,7 +230,7 @@ def list_projects():
           (SELECT title FROM entries e WHERE e.project_id = p.id AND e.kind = 'blocker'
              ORDER BY e.at, e.id LIMIT 1)                                                   AS first_blocker,
           (SELECT title FROM entries e WHERE e.project_id = p.id AND e.kind = 'todo'
-             ORDER BY e.at, e.id LIMIT 1)                                                   AS next_todo
+             ORDER BY e.position, e.at, e.id LIMIT 1)                                       AS next_todo
         FROM projects p
         ORDER BY CASE p.status WHEN 'open' THEN 0 WHEN 'blocked' THEN 1 WHEN 'paused' THEN 2 ELSE 3 END,
                  p.priority, last_at DESC, p.id DESC
@@ -247,7 +267,7 @@ def delete_project(pid):
 
 # ---- entries (todos + actions) ---------------------------------------------
 
-ENTRY_FIELDS = {"kind", "title", "note", "at"}
+ENTRY_FIELDS = {"kind", "title", "note", "at", "deadline"}
 
 
 @app.get("/api/projects/<int:pid>/entries")
@@ -267,6 +287,8 @@ def create_entry(pid):
     data.setdefault("at", now())
     data["project_id"] = pid
     data["created_at"] = now()
+    if data["kind"] == "todo":
+        data["position"] = top_position(pid)
     cols = ", ".join(data)
     cur = db().execute(
         f"INSERT INTO entries ({cols}) VALUES ({', '.join('?' * len(data))})", list(data.values())
@@ -277,12 +299,34 @@ def create_entry(pid):
     return jsonify(update_row("entries", cur.lastrowid, {})), 201
 
 
+def top_position(pid):
+    """Position that puts a todo at the top of its project's list (the card's next todo)."""
+    low = db().execute(
+        "SELECT MIN(position) FROM entries WHERE project_id = ? AND kind = 'todo'", [pid]
+    ).fetchone()[0]
+    return 0 if low is None else low - 1
+
+
+@app.put("/api/projects/<int:pid>/todo-order")
+def reorder_todos(pid):
+    ids = [int(i) for i in (request.json or {}).get("ids", [])]
+    db().executemany(
+        "UPDATE entries SET position = ? WHERE id = ? AND project_id = ? AND kind = 'todo'",
+        [(n, eid, pid) for n, eid in enumerate(ids)],
+    )
+    db().commit()
+    return "", 204
+
+
 @app.patch("/api/entries/<int:eid>")
 def patch_entry(eid):
     old = db().execute("SELECT project_id, kind FROM entries WHERE id = ?", [eid]).fetchone()
     if old is None:
         abort(404)
-    row = update_row("entries", eid, clean(request.json, ENTRY_FIELDS))
+    fields = clean(request.json, ENTRY_FIELDS)
+    if fields.get("kind") == "todo" and old["kind"] != "todo":
+        fields["position"] = top_position(old["project_id"])  # e.g. an action moved back to todo
+    row = update_row("entries", eid, fields)
     if "blocker" in (old["kind"], row["kind"]):
         sync_blocked(old["project_id"])
     return jsonify(row)
@@ -304,7 +348,7 @@ def delete_entry(eid):
 def open_todos():
     rows = db().execute(
         """
-        SELECT e.id, e.project_id, e.title, e.note, e.created_at, p.name AS project, p.color
+        SELECT e.id, e.project_id, e.title, e.note, e.created_at, e.deadline, p.name AS project, p.color
         FROM entries e JOIN projects p ON p.id = e.project_id
         WHERE e.kind = 'todo' AND p.status != 'closed'
         ORDER BY e.created_at DESC, e.id DESC

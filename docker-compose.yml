@@ -8,6 +8,5 @@ services:
       - ./data:/data
       - ./static:/app/static:ro
     environment:
-      MODIR_USER: ${MODIR_USER:-admin}
       MODIR_PASSWORD: ${MODIR_PASSWORD:?set MODIR_PASSWORD in .env}
     restart: unless-stopped
