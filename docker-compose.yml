@@ -7,6 +7,7 @@ services:
     volumes:
       - ./data:/data
       - ./static:/app/static:ro
+      - /etc/localtime:/etc/localtime:ro   # use this PC's timezone for server-side timestamps
     environment:
       MODIR_PASSWORD: ${MODIR_PASSWORD:?set MODIR_PASSWORD in .env}
     restart: unless-stopped
