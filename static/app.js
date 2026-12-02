@@ -167,13 +167,12 @@ function showClosed() {
 async function showOverview() {
   const todos = await api('GET', '/api/todos');
   const active = state.projects.filter(p => p.status !== 'closed');
-  // One row per priority tier (P1, P2). P2 starts compact (titles only) until expanded. Within a row: open projects first, then
-  // blocked, then paused; ties keep the API order (most recent activity first).
+  // One row per priority tier (P1, P2). P2 starts compact (titles only) until expanded. Within a row, items stay in a fixed
+  // order (creation order) so cards don't jump around when their status changes or new activity is logged.
   // Projects get the big priority-tier cards; tasks get a compact list below.
-  const STATUS_ORDER = { open: 0, blocked: 1, paused: 2 };
-  const byPrio = (a, b) => a.priority - b.priority || STATUS_ORDER[a.status] - STATUS_ORDER[b.status];
+  const byPrio = (a, b) => a.priority - b.priority || a.id - b.id;
   const projects = active.filter(p => p.type !== 'task');
-  const tasks = active.filter(p => p.type === 'task').sort(byPrio); // stable: keeps API activity order
+  const tasks = active.filter(p => p.type === 'task').sort(byPrio);
   const tiers = [1, 2].map(n => ({
     n,
     list: projects.filter(p => Math.min(p.priority, 2) === n).sort(byPrio),  // anything below P1 lands in P2
